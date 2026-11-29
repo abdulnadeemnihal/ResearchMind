@@ -23,6 +23,9 @@
     .suggestion-tab.active { border-color: #91a9ff; background: #34456b; }
     .suggestion-list { display: flex; flex-direction: column; gap: 8px; }
     .suggestion-list button { text-align: left; }
+    .page-links, #citations { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .muted { color: #aab6ca; }
+    button:disabled { cursor: wait; opacity: 0.6; }
   </style>
 </head>
 <body>
@@ -48,6 +51,10 @@
       </div>
       <div id="suggestions" style="margin-top: 10px;"></div>
       <pre id="answer"></pre>
+      <div id="answer-status" class="muted"></div>
+      <div id="citations"></div>
+      <h3 id="source-title"></h3>
+      <pre id="source-view"></pre>
     </section>
   </main>
   <script>
@@ -55,8 +62,41 @@
     let activeDocId = null;
     const suggestionCache = new Map();
 
+    function apiFetch(url, options = {}) {
+      return fetch(url, options);
+    }
+
+    async function checkResponse(response) {
+      if (response.ok) return response;
+      let message = `Request failed (${response.status})`;
+      try {
+        const data = await response.json();
+        if (data.detail) message = data.detail;
+      } catch {
+        // Keep the HTTP status when the server does not return JSON.
+      }
+      throw new Error(message);
+    }
+
+    async function showPage(docId, page) {
+      const title = document.getElementById("source-title");
+      const source = document.getElementById("source-view");
+      title.textContent = `Loading page ${page}...`;
+      source.textContent = "";
+      try {
+        const response = await checkResponse(await apiFetch(
+          `/documents/${encodeURIComponent(docId)}/pages/${page}`
+        ));
+        const data = await response.json();
+        title.textContent = `${data.filename} — page ${data.page}`;
+        source.textContent = data.text;
+      } catch (error) {
+        title.textContent = `Could not load page ${page}: ${error.message}`;
+      }
+    }
+
     async function refreshDocuments() {
-      const response = await fetch("/documents");
+      const response = await checkResponse(await apiFetch("/documents"));
       const docs = await response.json();
       const host = document.getElementById("documents");
       host.replaceChildren();
@@ -73,10 +113,26 @@
         const remove = document.createElement("button");
         remove.textContent = "Delete";
         remove.onclick = async () => {
-          await fetch(`/documents/${encodeURIComponent(doc.doc_id)}`, {method: "DELETE"});
-          suggestionCache.delete(doc.doc_id);
-          if (activeDocId === doc.doc_id) activeDocId = null;
-          await refreshDocuments();
+          remove.disabled = true;
+          statusEl.textContent = `Deleting ${doc.filename}...`;
+          try {
+            await checkResponse(await apiFetch(
+              `/documents/${encodeURIComponent(doc.doc_id)}`, {method: "DELETE"}
+            ));
+            suggestionCache.delete(doc.doc_id);
+            if (activeDocId === doc.doc_id) activeDocId = null;
+            try {
+              await refreshDocuments();
+            } catch (error) {
+              statusEl.textContent = `Deleted ${doc.filename}, but could not refresh the list: ${error.message}`;
+              return;
+            }
+            statusEl.textContent = `Deleted ${doc.filename}.`;
+          } catch (error) {
+            statusEl.textContent = `Could not delete ${doc.filename}: ${error.message}`;
+          } finally {
+            remove.disabled = false;
+          }
         };
         row.append(label, remove);
         host.append(row);
@@ -90,13 +146,13 @@
     async function generateSuggestions(doc) {
       if (suggestionCache.has(doc.doc_id)) return suggestionCache.get(doc.doc_id);
       try {
-        const response = await fetch("/suggested-questions", {
+        const response = await apiFetch("/suggested-questions", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({doc_id: doc.doc_id})
         });
+        await checkResponse(response);
         const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "Could not generate questions");
         suggestionCache.set(doc.doc_id, data.questions);
         return data.questions;
       } catch (error) {
@@ -135,7 +191,9 @@
       list.textContent = "Generating PDF-specific questions...";
       host.append(list);
 
+      for (const tab of tabs.children) tab.disabled = true;
       const questions = await generateSuggestions(doc);
+      for (const tab of tabs.children) tab.disabled = false;
       if (activeDocId !== doc.doc_id || list.dataset.docId !== activeDocId) return;
       list.replaceChildren();
       if (questions.error) {
@@ -155,44 +213,96 @@
           document.getElementById("ask").click();
         };
         list.append(button);
+        const pages = document.createElement("div");
+        pages.className = "page-links muted";
+        pages.append("Pages: ");
+        for (const page of item.pages) {
+          const pageButton = document.createElement("button");
+          pageButton.textContent = String(page);
+          pageButton.onclick = () => showPage(doc.doc_id, page);
+          pages.append(pageButton);
+        }
+        list.append(pages);
       }
     }
     document.getElementById("upload").onclick = async () => {
       const file = document.getElementById("file").files[0];
       if (!file) return statusEl.textContent = "Choose a PDF first.";
+      const button = document.getElementById("upload");
+      button.disabled = true;
       statusEl.textContent = "Uploading and indexing...";
       const body = new FormData();
       body.append("file", file);
       try {
-        const response = await fetch("/documents", {method: "POST", body});
+        const response = await apiFetch("/documents", {method: "POST", body});
+        await checkResponse(response);
         const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "Upload failed");
         statusEl.textContent = `Indexed ${data.chunks} chunks from ${data.pages} pages.`;
         activeDocId = data.doc_id;
-        await refreshDocuments();
+        try {
+          await refreshDocuments();
+        } catch (error) {
+          statusEl.textContent = `Indexed the PDF, but could not refresh the document list: ${error.message}`;
+        }
       } catch (error) {
-        statusEl.textContent = error.message;
+        statusEl.textContent = `Upload failed: ${error.message}`;
+      } finally {
+        button.disabled = false;
       }
     };
     document.getElementById("ask").onclick = async () => {
       const question = document.getElementById("question").value.trim();
-      if (!question) return;
+      if (!question) {
+        statusEl.textContent = "Enter a question first.";
+        return;
+      }
+      const button = document.getElementById("ask");
+      button.disabled = true;
+      const questionDocId = activeDocId;
       const answer = document.getElementById("answer");
+      const citations = document.getElementById("citations");
+      const sourceTitle = document.getElementById("source-title");
+      const sourceView = document.getElementById("source-view");
       answer.textContent = "";
-      const response = await fetch("/ask", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({question, doc_id: activeDocId})
-      });
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      while (true) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        answer.textContent += decoder.decode(value, {stream: true});
+      document.getElementById("answer-status").textContent = "";
+      citations.replaceChildren();
+      sourceTitle.textContent = "";
+      sourceView.textContent = "";
+      statusEl.textContent = "Searching documents and drafting an answer...";
+      try {
+        const response = await checkResponse(await apiFetch("/ask", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({question, doc_id: questionDocId})
+        }));
+        const data = await response.json();
+        answer.textContent = data.answer;
+        document.getElementById("answer-status").textContent = data.verified
+          ? "Citations match retrieved pages; the model's answer is not independently fact-checked."
+          : "Unverified answer: no valid citation from the retrieved pages was returned.";
+        for (const citation of data.citations) {
+          const link = document.createElement("button");
+          link.textContent = `${citation.filename}, p. ${citation.page}`;
+          link.onclick = async () => {
+            link.disabled = true;
+            try {
+              await showPage(questionDocId, citation.page);
+            } finally {
+              link.disabled = false;
+            }
+          };
+          citations.append(link);
+        }
+        statusEl.textContent = "Answer ready.";
+      } catch (error) {
+        statusEl.textContent = `Could not answer question: ${error.message}`;
+      } finally {
+        button.disabled = false;
       }
     };
-    refreshDocuments();
+    refreshDocuments().catch(error => {
+      statusEl.textContent = `Could not refresh documents: ${error.message}`;
+    });
   </script>
 </body>
 </html>

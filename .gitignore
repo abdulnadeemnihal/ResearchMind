@@ -1,7 +1,6 @@
 # Python virtual environment and generated files
-backend/venv/*
-!backend/venv/main.py
-!backend/venv/.gitignore
+backend/.venv/
+backend/venv/
 backend/__pycache__/
 **/__pycache__/
 *.py[cod]

@@ -2,11 +2,15 @@
 
 v2: cleaner chunking (no repeated headers, splits on sentences, no mid-word cuts).
 
-Run:  uvicorn main:app --reload --port 8000
+Run:  python main.py
 Docs: http://localhost:8000/docs
 """
+import hmac
 import io
+import ipaddress
 import json
+import logging
+import os
 import re
 import uuid
 from collections import Counter
@@ -14,36 +18,96 @@ from pathlib import Path
 
 import chromadb
 import ollama
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError, PdfStreamError
+from starlette.concurrency import run_in_threadpool
 
 BASE_DIR = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
 
-# ---- config (move to config.py later) ----
-LLM_MODEL = "qwen3.5:4b"
-EMBED_MODEL = "embeddinggemma"
-CHUNK_SIZE = 900       # target max characters per chunk
-CHUNK_OVERLAP = 150    # characters of the previous chunk repeated at the start
-MIN_CHUNK = 80         # drop tiny fragments
-TOP_K = 4
-MAX_DISTANCE = 0.65    # if even the best chunk is farther than this, say "not found"
-NUM_CTX = 3072         # smaller context = less VRAM on the RTX 3050
-DB_PATH = str(BASE_DIR / "chroma_db")   # always next to main.py, whatever folder you start uvicorn from
+LLM_MODEL = os.getenv("LLM_MODEL", "qwen3.5:4b")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "embeddinggemma")
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "900"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
+MIN_CHUNK = int(os.getenv("MIN_CHUNK", "80"))
+TOP_K = int(os.getenv("TOP_K", "4"))
+MAX_DISTANCE = float(os.getenv("MAX_DISTANCE", "0.65"))
+NUM_CTX = int(os.getenv("NUM_CTX", "3072"))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+MAX_UPLOAD_PAGES = int(os.getenv("MAX_UPLOAD_PAGES", "300"))
+DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "chroma_db"))
+HOST = os.getenv("APP_HOST", "127.0.0.1")
+PORT = int(os.getenv("PORT", "8000"))
+API_KEY = os.getenv("API_KEY", "")
+
+if CHUNK_SIZE < 1 or not 0 <= CHUNK_OVERLAP < CHUNK_SIZE:
+    raise ValueError("CHUNK_SIZE must be positive and CHUNK_OVERLAP must be smaller")
+if MIN_CHUNK < 0 or not 1 <= TOP_K <= 50 or NUM_CTX < 1:
+    raise ValueError("MIN_CHUNK, TOP_K, and NUM_CTX must be within their supported ranges")
+if MAX_UPLOAD_BYTES < 1 or MAX_UPLOAD_PAGES < 1:
+    raise ValueError("MAX_UPLOAD_BYTES and MAX_UPLOAD_PAGES must be positive")
+if not 1 <= PORT <= 65535:
+    raise ValueError("PORT must be between 1 and 65535")
+
+UPLOAD_LIMIT_DETAIL = f"PDF exceeds the configured {MAX_UPLOAD_BYTES:,}-byte upload limit"
 
 app = FastAPI(title="ResearchMind AI")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],  # your future Next.js dev server
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 client = chromadb.PersistentClient(path=DB_PATH)
 collection = client.get_or_create_collection("papers", metadata={"hnsw:space": "cosine"})
+
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    protected = (
+        request.url.path.startswith("/documents")
+        or request.url.path in {"/search", "/ask", "/suggested-questions"}
+    )
+    if protected:
+        client_host = request.client.host if request.client else ""
+        try:
+            is_loopback = ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            is_loopback = False
+
+        if not API_KEY and not is_loopback:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "LAN API access is disabled; configure API_KEY to allow it"},
+            )
+        if API_KEY:
+            supplied_key = request.headers.get("x-api-key", "")
+            if not hmac.compare_digest(supplied_key, API_KEY):
+                return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def limit_upload_request_size(request: Request, call_next):
+    if request.url.path == "/documents" and request.method == "POST":
+        content_length = request.headers.get("content-length")
+        if content_length is None:
+            return JSONResponse(
+                status_code=411,
+                content={"detail": "Upload requests must include a Content-Length header"},
+            )
+        try:
+            request_size = int(content_length)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+        if request_size < 0:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+        if request_size > MAX_UPLOAD_BYTES + 1024 * 1024:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": UPLOAD_LIMIT_DETAIL},
+            )
+    return await call_next(request)
 
 
 # ---------------------------------------------------------------- chunking
@@ -133,6 +197,31 @@ def embed(texts: list[str]) -> list[list[float]]:
     return ollama.embed(model=EMBED_MODEL, input=texts)["embeddings"]
 
 
+def retrieve(question: str, doc_id: str | None = None, top_k: int | None = None):
+    if doc_id:
+        stored = collection.get(where={"doc_id": doc_id}, include=["metadatas"])
+        if not stored["ids"]:
+            raise HTTPException(404, "Document not found")
+    kwargs = {
+        "query_embeddings": embed([question]),
+        "n_results": top_k or TOP_K,
+    }
+    if doc_id:
+        kwargs["where"] = {"doc_id": doc_id}
+    result = collection.query(**kwargs)
+    documents = (result.get("documents") or [[]])[0] or []
+    metadatas = (result.get("metadatas") or [[]])[0] or []
+    distances = (result.get("distances") or [[]])[0] or []
+    matches = [
+        {"text": text, "metadata": metadata, "distance": distance}
+        for text, metadata, distance in zip(documents, metadatas, distances)
+        if text and metadata and distance is not None
+    ]
+    if not matches:
+        raise HTTPException(404, "No matching documents or indexed chunks found")
+    return matches
+
+
 # ------------------------------------------------------------------- routes
 @app.get("/health")
 def health():
@@ -155,36 +244,69 @@ def list_documents():
 
 @app.post("/documents")
 async def upload_document(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
+    filename = file.filename or ""
+    if not filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are supported")
 
-    reader = PdfReader(io.BytesIO(await file.read()))
-    raw_pages = [(p.extract_text() or "") for p in reader.pages]
-    boilerplate = find_boilerplate(raw_pages)
+    try:
+        contents = await file.read(MAX_UPLOAD_BYTES + 1)
+    finally:
+        await file.close()
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, UPLOAD_LIMIT_DETAIL)
+    return await run_in_threadpool(index_document, filename, contents)
 
-    doc_id = uuid.uuid4().hex[:8]
+
+def index_document(filename: str, contents: bytes):
+    try:
+        reader = PdfReader(io.BytesIO(contents))
+        if reader.is_encrypted:
+            raise HTTPException(400, "Encrypted PDFs are not supported; upload an unencrypted PDF")
+        if len(reader.pages) > MAX_UPLOAD_PAGES:
+            raise HTTPException(413, f"PDF exceeds the {MAX_UPLOAD_PAGES}-page limit")
+        raw_pages = [(page.extract_text() or "") for page in reader.pages]
+    except HTTPException:
+        raise
+    except (PdfReadError, PdfStreamError, ValueError) as error:
+        raise HTTPException(400, "Invalid or unreadable PDF file") from error
+
+    boilerplate = find_boilerplate(raw_pages)
+    doc_id = uuid.uuid4().hex
     ids, texts, metas = [], [], []
 
     for page_num, raw in enumerate(raw_pages, start=1):
         for i, piece in enumerate(chunk_text(clean_page(raw, boilerplate))):
             ids.append(f"{doc_id}-p{page_num}-c{i}")
             texts.append(piece)
-            metas.append({"doc_id": doc_id, "filename": file.filename, "page": page_num})
+            metas.append({"doc_id": doc_id, "filename": filename, "page": page_num})
 
     if not texts:
-        raise HTTPException(422, "No extractable text (scanned PDF? it needs OCR)")
+        raise HTTPException(422, "No extractable text (scanned PDFs require OCR)")
 
-    for i in range(0, len(texts), 32):  # embed in small batches
-        batch = slice(i, i + 32)
-        collection.add(
-            ids=ids[batch],
-            documents=texts[batch],
-            metadatas=metas[batch],
-            embeddings=embed(texts[batch]),
-        )
+    try:
+        for i in range(0, len(texts), 32):
+            batch = slice(i, i + 32)
+            collection.add(
+                ids=ids[batch],
+                documents=texts[batch],
+                metadatas=metas[batch],
+                embeddings=embed(texts[batch]),
+            )
+    except Exception as error:
+        try:
+            collection.delete(where={"doc_id": doc_id})
+        except Exception:
+            logger.exception("Could not remove partially indexed chunks for document %s", doc_id)
+            raise HTTPException(
+                500,
+                "Indexing failed and partial chunks could not be removed; check the server logs",
+            ) from error
+        logger.exception("Indexing failed for document %s; partial chunks were removed", doc_id)
+        raise HTTPException(500, "Indexing failed; partial document chunks were removed") from error
+
     return {
         "doc_id": doc_id,
-        "filename": file.filename,
+        "filename": filename,
         "pages": len(reader.pages),
         "chunks": len(texts),
         "removed_repeated_lines": sorted(boilerplate)[:5],
@@ -198,12 +320,39 @@ def delete_document(doc_id: str):
 
 
 class Question(BaseModel):
-    question: str
+    question: str = Field(min_length=1)
     doc_id: str | None = None
+    top_k: int | None = Field(default=None, ge=1, le=50)
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Question must not be blank")
+        return value
+
+    @field_validator("doc_id")
+    @classmethod
+    def document_id_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Document ID must not be blank")
+        return value
 
 
 class SuggestionRequest(BaseModel):
     doc_id: str | None = None
+
+    @field_validator("doc_id")
+    @classmethod
+    def document_id_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Document ID must not be blank")
+        return value
 
 
 @app.post("/suggested-questions")
@@ -237,7 +386,7 @@ def suggested_questions(req: SuggestionRequest):
         "Do not include generic questions or questions requiring outside knowledge. "
         "Return a JSON object with exactly one 'questions' array. Each item needs "
         "'question' and 'pages' fields. "
-        "Pages must be source page numbers from the chunk labels.\n\n"
+        "Pages must be source page numbers from the chunk labels and must be integers.\n\n"
         f"Context:\n{context}"
     )
     suggestions = None
@@ -264,16 +413,25 @@ def suggested_questions(req: SuggestionRequest):
         raise HTTPException(502, "The model did not return valid question JSON")
 
     clean = []
+    valid_pages = {page for page, _ in chunks}
     for item in suggestions:
+        if not isinstance(item, dict):
+            continue
         question = item.get("question")
         pages = item.get("pages", [])
-        if isinstance(question, str) and question.strip():
+        if isinstance(question, str) and question.strip() and isinstance(pages, list):
+            cited_pages = {
+                page
+                for page in pages
+                if isinstance(page, int)
+                and not isinstance(page, bool)
+                and page in valid_pages
+            }
+            if not cited_pages:
+                continue
             clean.append({
                 "question": question.strip(),
-                "pages": sorted({
-                    int(page) for page in pages
-                    if isinstance(page, (int, float)) and float(page).is_integer()
-                }),
+                "pages": sorted(cited_pages),
             })
         if len(clean) == 8:
             break
@@ -287,13 +445,15 @@ def search(q: Question):
     """Retrieval only - use this to judge retrieval quality separately from the LLM."""
     if collection.count() == 0:
         raise HTTPException(400, "Upload a document first")
-    kwargs = {"query_embeddings": embed([q.question]), "n_results": TOP_K}
-    if q.doc_id:
-        kwargs["where"] = {"doc_id": q.doc_id}
-    res = collection.query(**kwargs)
+    matches = retrieve(q.question, q.doc_id, q.top_k)
     return [
-        {"text": d, "filename": m["filename"], "page": m["page"], "distance": dist}
-        for d, m, dist in zip(res["documents"][0], res["metadatas"][0], res["distances"][0])
+        {
+            "text": match["text"],
+            "filename": match["metadata"]["filename"],
+            "page": match["metadata"]["page"],
+            "distance": match["distance"],
+        }
+        for match in matches
     ]
 
 
@@ -302,50 +462,95 @@ def ask(q: Question):
     if collection.count() == 0:
         raise HTTPException(400, "Upload a document first")
 
-    kwargs = {"query_embeddings": embed([q.question]), "n_results": TOP_K}
-    if q.doc_id:
-        kwargs["where"] = {"doc_id": q.doc_id}
-    res = collection.query(**kwargs)
-    if min(res["distances"][0]) > MAX_DISTANCE:
-        return StreamingResponse(
-            iter(["I could not find this in the uploaded documents."]),
-            media_type="text/plain",
-        )
+    matches = retrieve(q.question, q.doc_id, q.top_k)
+    if min(match["distance"] for match in matches) > MAX_DISTANCE:
+        return {
+            "answer": "I could not find this in the uploaded documents.",
+            "citations": [],
+            "verified": False,
+        }
+
+    sources = {
+        f"S{index}": match
+        for index, match in enumerate(matches, start=1)
+    }
     context = "\n\n".join(
-        f"[{m['filename']}, p.{m['page']}]\n{d}"
-        for d, m in zip(res["documents"][0], res["metadatas"][0])
+        f"[{source_id}] {match['metadata']['filename']}, "
+        f"p.{match['metadata']['page']}\n{match['text']}"
+        for source_id, match in sources.items()
     )
-    sources = sorted({f"{m['filename']} p.{m['page']}" for m in res["metadatas"][0]})
 
     messages = [
         {
             "role": "system",
             "content": (
-                "You are a research assistant. Answer ONLY from the context below. "
-                "Cite sources like [filename, p.N]. If the context does not contain "
-                "the answer, say you could not find it in the documents."
+                "You are a research assistant. Answer only from the provided context. "
+                "Return a JSON object with a non-empty 'answer' string and a 'citations' "
+                "array containing only source IDs (such as S1) that directly support "
+                "the answer. Keep source IDs out of the answer text and do not invent "
+                "IDs. If the context does not answer the "
+                "question, say so and return an empty citations array."
             ),
         },
         {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {q.question}"},
     ]
+    response = ollama.chat(
+        model=LLM_MODEL,
+        messages=messages,
+        stream=False,
+        think=False,
+        format="json",
+        options={"num_ctx": NUM_CTX, "temperature": 0.2},
+    )
+    try:
+        parsed = json.loads(response["message"]["content"])
+    except (KeyError, TypeError, json.JSONDecodeError) as error:
+        raise HTTPException(502, "The model did not return valid answer JSON") from error
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("answer"), str) or not parsed["answer"].strip():
+        raise HTTPException(502, "The model returned an invalid answer shape")
 
-    def stream():
-        for part in ollama.chat(
-            model=LLM_MODEL,
-            messages=messages,
-            stream=True,
-            think=False,  # skip Qwen's reasoning phase: faster for RAG
-            options={"num_ctx": NUM_CTX, "temperature": 0.2},
-        ):
-            yield part["message"]["content"]
-        yield "\n\nSources: " + ", ".join(sources)
+    references = parsed.get("citations", [])
+    if not isinstance(references, list):
+        references = []
+    citations = []
+    citations_valid = True
+    seen_pages = set()
+    for reference in references:
+        match = sources.get(reference) if isinstance(reference, str) else None
+        if not match:
+            citations_valid = False
+            continue
+        metadata = match["metadata"]
+        page_key = (metadata["filename"], metadata["page"])
+        if page_key not in seen_pages:
+            citations.append({"filename": metadata["filename"], "page": metadata["page"]})
+            seen_pages.add(page_key)
+    return {
+        "answer": parsed["answer"].strip(),
+        "citations": citations,
+        "verified": bool(citations) and citations_valid,
+    }
 
-    return StreamingResponse(stream(), media_type="text/plain")
+
+@app.get("/documents/{doc_id}/pages/{page}")
+def get_document_page(doc_id: str, page: int):
+    stored = collection.get(
+        where={"$and": [{"doc_id": doc_id}, {"page": page}]},
+        include=["documents", "metadatas"],
+    )
+    documents = stored.get("documents") or []
+    metadatas = stored.get("metadatas") or []
+    if not documents or not metadatas:
+        raise HTTPException(404, "No indexed chunks found for that document page")
+    return {
+        "filename": metadatas[0]["filename"],
+        "page": page,
+        "text": "\n\n".join(doc for doc in documents if doc),
+    }
 
 
 # ----------------------------------------------------------------- web UI
-# static/index.html is served at http://localhost:8000/  (same origin: no CORS issues,
-# and other devices on your Wi-Fi can use it if you start uvicorn with --host 0.0.0.0)
+# static/index.html is served from the same origin as the API.
 STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.is_dir():
     app.mount("/app", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
@@ -353,3 +558,7 @@ if STATIC_DIR.is_dir():
     @app.get("/", include_in_schema=False)
     def root():
         return RedirectResponse("/app/")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=HOST, port=PORT)
